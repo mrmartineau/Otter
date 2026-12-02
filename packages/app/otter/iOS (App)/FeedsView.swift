@@ -28,6 +28,8 @@ struct FeedsView: View {
     @State private var isAddingFeed = false
     @State private var newFeedURL = ""
     @State private var message: String?
+    @State private var query = ""
+    @State private var isEditingFolders = false
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.openURL) private var openURL
 
@@ -58,6 +60,22 @@ struct FeedsView: View {
             if let currentFolder { return store.mergedItems(folder: currentFolder) }
             return store.items(for: current)
         }
+    }
+
+    /// `items` narrowed by the search box: title, summary, author, site, feed name.
+    private var shownItems: [FeedItem] {
+        let words = query.split(separator: " ").map(String.init)
+        guard !words.isEmpty else { return items }
+        return items.filter { item in
+            let text = [item.title, item.summary, item.author, item.host, store.title(forSource: item.sourceID)]
+                .compactMap { $0 }.joined(separator: " ")
+            return words.allSatisfy { text.localizedCaseInsensitiveContains($0) }
+        }
+    }
+
+    /// The feed on screen, when it is a subscription (not built in, not a merged view).
+    private var selectedSubscription: FeedSubscription? {
+        store.subscriptions.first { $0.id == current }
     }
 
     /// The sources the current view draws from — what "syncing" refers to.
@@ -130,6 +148,16 @@ struct FeedsView: View {
                         } label: {
                             Label("Add feed…", systemImage: "plus")
                         }
+                        if selectedSubscription != nil {
+                            Button {
+                                isEditingFolders = true
+                            } label: {
+                                Label(
+                                    folderSummary,
+                                    systemImage: "folder"
+                                )
+                            }
+                        }
                         if selectedSource != nil {
                             Button {
                                 store.markAllRead(sourceID: current)
@@ -158,6 +186,10 @@ struct FeedsView: View {
                 }
             }
             .task { await store.refreshIfStale() }
+            .onChange(of: current) { query = "" }
+            .sheet(isPresented: $isEditingFolders) {
+                if let selectedSubscription { FeedFoldersSheet(subscriptionID: selectedSubscription.id) }
+            }
             .onChange(of: scenePhase) { _, phase in
                 if phase == .active { Task { await store.refreshIfStale() } }
             }
@@ -187,9 +219,15 @@ struct FeedsView: View {
         }
     }
 
+    /// "Folders" and where the feed is now, so the menu answers the question.
+    private var folderSummary: String {
+        guard let folders = selectedSubscription?.folders, !folders.isEmpty else { return "Folders: none" }
+        return "Folders: " + folders.joined(separator: ", ")
+    }
+
     private var list: some View {
         List {
-            ForEach(items) { item in
+            ForEach(shownItems) { item in
                 FeedRow(
                     item: item,
                     isRead: store.isRead(item),
@@ -250,8 +288,11 @@ struct FeedsView: View {
         }
         .listStyle(.plain)
         .otterTheme()
+        .searchable(text: $query, prompt: "Search \(currentTitle)")
         .overlay {
-            if items.isEmpty {
+            if !items.isEmpty, shownItems.isEmpty {
+                ContentUnavailableView.search(text: query)
+            } else if items.isEmpty {
                 if store.refreshing.contains(current) {
                     ProgressView()
                 } else if let error = store.errorsBySource[current], selectedSource != nil {
@@ -306,6 +347,69 @@ struct FeedsView: View {
                 message = error.localizedDescription
             }
         }
+    }
+}
+
+/// Pick the folders one feed is in. A feed can be in several.
+private struct FeedFoldersSheet: View {
+    let subscriptionID: String
+    @ObservedObject private var store = FeedStore.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var isNaming = false
+    @State private var newName = ""
+
+    private var subscription: FeedSubscription? {
+        store.subscriptions.first { $0.id == subscriptionID }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                ForEach(store.folders, id: \.self) { folder in
+                    let isIn = subscription?.folders.contains(folder) ?? false
+                    Button {
+                        toggle(folder)
+                    } label: {
+                        HStack {
+                            Label(folder, systemImage: "folder")
+                            Spacer()
+                            if isIn { Image(systemName: "checkmark") }
+                        }
+                    }
+                    .foregroundStyle(.primary)
+                    .accessibilityAddTraits(isIn ? .isSelected : [])
+                }
+                Button {
+                    isNaming = true
+                } label: {
+                    Label("New folder…", systemImage: "plus")
+                }
+            }
+            .navigationTitle(subscription?.title ?? "Folders")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }
+                }
+            }
+            .alert("New folder", isPresented: $isNaming) {
+                TextField("Name", text: $newName)
+                Button("Add") {
+                    let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+                    newName = ""
+                    if !name.isEmpty { toggle(name) }
+                }
+                Button("Cancel", role: .cancel) { newName = "" }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func toggle(_ folder: String) {
+        guard let subscription else { return }
+        var folders = subscription.folders
+        if let index = folders.firstIndex(of: folder) { folders.remove(at: index) } else { folders.append(folder) }
+        store.setFolders(folders, for: subscription)
     }
 }
 

@@ -52,8 +52,40 @@ nonisolated struct FeedSubscription: Identifiable, Hashable, Codable {
     let id: String
     var url: String
     var title: String
-    /// OPML folder, e.g. "Design". Nested folders join with " / ".
-    var folder: String?
+    /// OPML folders, e.g. ["Design"]. A feed can be in several. Nested folders
+    /// join with " / ". Empty means loose.
+    var folders: [String] = []
+
+    init(id: String, url: String, title: String, folders: [String] = []) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.folders = folders
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case id, url, title, folders
+        /// Saved before a feed could be in more than one folder.
+        case folder
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        url = try c.decode(String.self, forKey: .url)
+        title = try c.decode(String.self, forKey: .title)
+        folders = try c.decodeIfPresent([String].self, forKey: .folders)
+            ?? c.decodeIfPresent(String.self, forKey: .folder).map { [$0] }
+            ?? []
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(url, forKey: .url)
+        try c.encode(title, forKey: .title)
+        try c.encode(folders, forKey: .folders)
+    }
 }
 
 nonisolated enum HTMLText {

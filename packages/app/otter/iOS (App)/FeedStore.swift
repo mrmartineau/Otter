@@ -87,12 +87,13 @@ final class FeedStore: ObservableObject {
 
     /// Folder names from the OPML import, sorted. Feeds without one are loose.
     var folders: [String] {
-        Array(Set(subscriptions.compactMap(\.folder))).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+        Array(Set(subscriptions.flatMap(\.folders))).sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
     }
 
+    /// A feed in several folders shows up in each. `nil` is the loose feeds.
     func subscriptions(in folder: String?) -> [FeedSubscription] {
         subscriptions
-            .filter { $0.folder == folder }
+            .filter { folder.map($0.folders.contains) ?? $0.folders.isEmpty }
             .sorted { $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending }
     }
 
@@ -101,6 +102,13 @@ final class FeedStore: ObservableObject {
         let ids = (all ? subscriptions : subscriptions(in: folder)).map(\.id)
         return ids.flatMap { items(for: $0) }
             .sorted { ($0.publishedAt ?? .distantPast) > ($1.publishedAt ?? .distantPast) }
+    }
+
+    /// Replaces the folders a feed is in. Empty makes it loose.
+    func setFolders(_ folders: [String], for subscription: FeedSubscription) {
+        guard let index = subscriptions.firstIndex(where: { $0.id == subscription.id }) else { return }
+        subscriptions[index].folders = folders
+        saveSubscriptions()
     }
 
     func title(forSource id: String) -> String? {
@@ -230,7 +238,7 @@ final class FeedStore: ObservableObject {
 
         let id = "rss:" + UUID().uuidString
         let parsed = try await RSSSource.load(url, sourceID: id)
-        let subscription = FeedSubscription(id: id, url: url.absoluteString, title: title ?? parsed.title ?? url.host ?? text, folder: folder)
+        let subscription = FeedSubscription(id: id, url: url.absoluteString, title: title ?? parsed.title ?? url.host ?? text, folders: folder.map { [$0] } ?? [])
         subscriptions.append(subscription)
         itemsBySource[id] = parsed.items
         lastRefreshBySource[id] = Date()
@@ -258,11 +266,26 @@ final class FeedStore: ObservableObject {
     /// Feeds that fail still stay subscribed — a site that is down today may
     /// be back tomorrow — and are listed with the reason so the caller can say so.
     func importOPML(_ data: Data) async -> (added: Int, failed: [String]) {
-        var known = Set(subscriptions.map(\.url))
-        let new = OPML.feeds(in: data).compactMap { outline -> FeedSubscription? in
+        // The same feed under two folders is one subscription in both. A feed
+        // already subscribed picks up the folders it was missing.
+        var byURL = Dictionary(subscriptions.enumerated().map { ($1.url, $0) }, uniquingKeysWith: { a, _ in a })
+        var new: [FeedSubscription] = []
+        for outline in OPML.feeds(in: data) {
             let text = outline.url.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let url = URL(string: text), let host = url.host, known.insert(url.absoluteString).inserted else { return nil }
-            return FeedSubscription(id: "rss:" + UUID().uuidString, url: url.absoluteString, title: outline.title ?? host, folder: outline.folder)
+            guard let url = URL(string: text), let host = url.host else { continue }
+            let key = url.absoluteString
+            if let index = byURL[key] {
+                guard let folder = outline.folder else { continue }
+                if index < subscriptions.count {
+                    if !subscriptions[index].folders.contains(folder) { subscriptions[index].folders.append(folder) }
+                } else {
+                    let i = index - subscriptions.count
+                    if !new[i].folders.contains(folder) { new[i].folders.append(folder) }
+                }
+            } else {
+                byURL[key] = subscriptions.count + new.count
+                new.append(FeedSubscription(id: "rss:" + UUID().uuidString, url: key, title: outline.title ?? host, folders: outline.folder.map { [$0] } ?? []))
+            }
         }
         subscriptions += new
         saveSubscriptions()
@@ -322,11 +345,11 @@ nonisolated enum OPML {
         let feed = { (s: FeedSubscription, indent: String) in
             "\(indent)<outline type=\"rss\" text=\"\(escape(s.title))\" title=\"\(escape(s.title))\" xmlUrl=\"\(escape(s.url))\"/>"
         }
-        var lines = subscriptions.filter { $0.folder == nil }.map { feed($0, "    ") }
-        let folders = Array(Set(subscriptions.compactMap(\.folder))).sorted()
+        var lines = subscriptions.filter { $0.folders.isEmpty }.map { feed($0, "    ") }
+        let folders = Array(Set(subscriptions.flatMap(\.folders))).sorted()
         for folder in folders {
             lines.append("    <outline text=\"\(escape(folder))\" title=\"\(escape(folder))\">")
-            lines += subscriptions.filter { $0.folder == folder }.map { feed($0, "      ") }
+            lines += subscriptions.filter { $0.folders.contains(folder) }.map { feed($0, "      ") }
             lines.append("    </outline>")
         }
         return """

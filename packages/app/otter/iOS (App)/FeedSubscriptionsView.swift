@@ -45,6 +45,7 @@ struct FeedSubscriptionsView: View {
                             }
                         }
                         .onDelete { offsets in
+                            // A feed in two folders is one subscription: this removes it from both.
                             for index in offsets { store.unsubscribe(feeds[index]) }
                         }
 
